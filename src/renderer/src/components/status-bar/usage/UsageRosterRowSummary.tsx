@@ -1,5 +1,6 @@
 import React from 'react'
 import { useIntlLocale, useTranslate } from '@/i18n/use-translate'
+import { cn } from '@/lib/class-names'
 import type { ProviderRateLimits } from '../../../../../shared/agent-usage/rate-limits/rate-limit-types'
 import type { UsagePercentageDisplay } from '../../../../../shared/agent-usage/display/usage-percentage-display'
 import { formatPrepaidBalanceSummary } from '../../../../../shared/agent-usage/display/prepaid-balance-format'
@@ -19,6 +20,29 @@ import { getUsageHealthTone } from './usage-health-tone'
 import { UsageBar, UsageValue } from './usage-meter'
 import { formatSummaryPoolGroupLabel } from './usage-pool-label'
 
+// Why: the caption slot (reset or scoped flag) hides on narrow panels like the pool label, and
+// when shown keeps 40px; text-right puts any leftover floor beside the row's empty middle.
+const CAPTION_SLOT_CLASS =
+  'min-w-10 shrink truncate text-right text-[11px] text-muted-foreground @max-[340px]:hidden'
+
+/**
+ * The summary's own minimum, as the sum of its visible children's floors (meter 30 + value 36 + gap
+ * 8; caption 40 + gap 8 from 340px; pool 32 + gap 8 from 400px). An intrinsic minimum would be
+ * the full text width, so the wrapper could never let a localized caption yield.
+ */
+function summaryFloorClass(hasCaption: boolean, hasPool: boolean): string {
+  if (hasCaption && hasPool) {
+    return 'min-w-[74px] @min-[340px]:min-w-[122px] @min-[400px]:min-w-[162px]'
+  }
+  if (hasCaption) {
+    return 'min-w-[74px] @min-[340px]:min-w-[122px]'
+  }
+  if (hasPool) {
+    return 'min-w-[74px] @min-[400px]:min-w-[114px]'
+  }
+  return 'min-w-[74px]'
+}
+
 function ScopedUsageFlag({
   p,
   section,
@@ -33,7 +57,7 @@ function ScopedUsageFlag({
     <span
       data-usage-scoped-urgent
       title={formatScopedUsageTitle(p, section, display, t)}
-      className="shrink-0 text-[11px] text-muted-foreground"
+      className={cn(CAPTION_SLOT_CLASS, 'max-w-24')}
     >
       {`${section.label} ${formatBareUsagePercentage(section.window.usedPercent, display, t)}`}
     </span>
@@ -43,22 +67,30 @@ function ScopedUsageFlag({
 export function UsageRosterRowSummary({
   p,
   display,
-  now
+  now,
+  className
 }: {
   p: ProviderRateLimits
   display: UsagePercentageDisplay
   now: number
+  className?: string
 }): React.JSX.Element {
   const t = useTranslate()
   const intlLocale = useIntlLocale()
   const headline = getUsageHeadlineSection(p, t)
   if (!headline && p.prepaidBalance) {
+    const balance = formatPrepaidBalanceSummary(p.prepaidBalance)
     return (
       <span
         data-usage-balance
-        className="ml-auto shrink-0 text-right text-[12px] font-medium tabular-nums text-foreground"
+        title={balance}
+        // Why shrink: several currencies can outgrow the summary floor the row budget assumes.
+        className={cn(
+          'ml-auto min-w-0 shrink truncate text-right text-[12px] font-medium tabular-nums text-foreground',
+          className
+        )}
       >
-        {formatPrepaidBalanceSummary(p.prepaidBalance)}
+        {balance}
       </span>
     )
   }
@@ -66,7 +98,7 @@ export function UsageRosterRowSummary({
     // Why: a Fable/MCP-only reading is still a reading; show it where the value goes, at any level.
     const only = getTopScopedSection(p, t)
     return (
-      <span className="ml-auto flex shrink-0 items-center gap-2">
+      <span className={cn('ml-auto flex shrink-0 items-center gap-2', className)}>
         {only ? (
           <span
             data-usage-scoped-only
@@ -94,10 +126,25 @@ export function UsageRosterRowSummary({
       ? null
       : (formatLocalizedResetDuration(resetsAt, now, intlLocale) ??
         t('auto.components.status.bar.InlineUsageBars.now', 'now'))
+  const resetCaption =
+    resetsAt === null ? null : formatResetsInCaption(resetsAt, now, intlLocale, t)
+  const hasCaption = (showScoped && scoped !== null) || resetLabel !== null
   return (
-    <span className="ml-auto flex shrink-0 items-center gap-2">
+    <span
+      data-usage-summary=""
+      className={cn(
+        'ml-auto flex shrink items-center gap-2',
+        summaryFloorClass(hasCaption, Boolean(poolLabel)),
+        className
+      )}
+    >
       {poolLabel ? (
-        <span className="max-w-24 truncate text-[11px] text-muted-foreground" title={poolLabel}>
+        <span
+          data-usage-pool=""
+          // Why shrink-[4]: the pool name yields before the reset caption beside it.
+          className="max-w-24 min-w-8 shrink-[4] truncate text-right text-[11px] text-muted-foreground @max-[400px]:hidden"
+          title={poolLabel}
+        >
           {poolLabel}
         </span>
       ) : null}
@@ -106,8 +153,9 @@ export function UsageRosterRowSummary({
       ) : resetLabel ? (
         <span
           data-usage-reset
-          aria-label={formatResetsInCaption(resetsAt, now, intlLocale, t) ?? undefined}
-          className="text-[11px] text-muted-foreground @max-[340px]:hidden"
+          aria-label={resetCaption ?? undefined}
+          title={resetCaption ?? undefined}
+          className={cn(CAPTION_SLOT_CLASS, 'max-w-20')}
         >
           {resetLabel}
         </span>
@@ -115,12 +163,12 @@ export function UsageRosterRowSummary({
       <UsageBar
         usedPercent={headline.window.usedPercent}
         display={display}
-        className="h-[5px] w-[30px]"
+        className="h-[5px] w-[30px] shrink-0"
       />
       <UsageValue
         usedPercent={headline.window.usedPercent}
         display={display}
-        className="w-9 text-right text-[12px] font-medium"
+        className="w-9 shrink-0 text-right text-[12px] font-medium"
       />
     </span>
   )
