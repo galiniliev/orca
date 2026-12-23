@@ -56,6 +56,7 @@ const cases = []
 let firstFailure = null
 let session = null
 const owned = new Set()
+const liveSessions = []
 const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 const alive = (pid) => {
   try {
@@ -198,8 +199,29 @@ async function launch(label) {
   await delay(500)
   assert.equal(alive(child.pid), true, 'sidecar must be live before test')
   owned.add(child.pid)
-  return { pid, sidecar: child, daemonPid: daemon.pid, markerPid, heartbeat }
+  const state = { pid, sidecar: child, daemonPid: daemon.pid, markerPid, heartbeat }
+  liveSessions.push(state)
+  return state
 }
+async function sessionsSurvive() {
+  const evidence = []
+  assert.ok(liveSessions.length > 0)
+  for (const state of liveSessions) {
+    const row = {
+      daemonPid: state.daemonPid,
+      sessionPid: state.markerPid,
+      daemonSurvived: alive(state.daemonPid),
+      sessionSurvived: alive(state.markerPid),
+      heartbeatAdvancing: await probeHeartbeatAdvancing(state.heartbeat)
+    }
+    evidence.push(row)
+    assert.equal(row.daemonSurvived, true)
+    assert.equal(row.sessionSurvived, true)
+    assert.equal(row.heartbeatAdvancing, true)
+  }
+  return evidence
+}
+
 async function busy(stale) {
   const state = await launch(stale ? 'stale-lock' : 'busy')
   if (existsSync(lock)) {
@@ -229,6 +251,13 @@ async function busy(stale) {
   const after = tree(installDir)
   const observed = {
     ...result,
+    originalPids: {
+      main: state.pid,
+      sidecar: state.sidecar.pid,
+      daemon: state.daemonPid,
+      session: state.markerPid
+    },
+    sidecarExitCode: state.sidecar.exitCode,
     appSurvived: alive(state.pid),
     sidecarSurvived: alive(state.sidecar.pid),
     daemonSurvived: alive(state.daemonPid),
@@ -260,6 +289,12 @@ async function busy(stale) {
     assert.equal(result.code, 1618, 'external busy installer must return exact retry status')
     assert.equal(observed.appSurvived, true)
     assert.equal(observed.sidecarSurvived, true)
+    assert.equal(state.sidecar.exitCode, null, 'original child handle must not have exited')
+    assert.equal(
+      await session.app.evaluate(() => process.pid),
+      state.pid,
+      'original main must still respond'
+    )
     assert.equal(observed.installationUnchanged, true)
     assert.equal(observed.lockUnchanged, true)
     assert.deepEqual(events, [], 'no stop-sidecar lock may be published even transiently')
@@ -335,7 +370,35 @@ try {
         'old installation must have been replaced, not skipped'
       )
       assert.equal(existsSync(lock), false)
-      return { ...result, oldPayloadRemoved: true }
+      return { ...result, oldPayloadRemoved: true, sessions: await sessionsSurvive() }
+    })
+
+    await record('admitted native installer handoff without force-run', async () => {
+      const state = await launch('native-handoff')
+      await close()
+      assert.equal(alive(state.pid), false, 'native handoff starts after graceful main exit')
+      assert.equal(
+        alive(state.sidecar.pid),
+        true,
+        'leftover in-install helper must make an unadmitted probe busy'
+      )
+      const result = await install(['/S', '--updated', '--orca-update-handoff'])
+      assert.equal(result.code, 0, 'admitted handoff must retain normal install behavior')
+      assert.equal(
+        alive(state.sidecar.pid),
+        false,
+        'admitted installer must finish replacing a busy old payload'
+      )
+      assert.equal(existsSync(exe), true)
+      assert.equal(existsSync(lock), false)
+      return {
+        ...result,
+        originalPids: { main: state.pid, sidecar: state.sidecar.pid },
+        helperExited: true,
+        sessions: await sessionsSurvive(),
+        boundary:
+          'Direct native installer argv; actual production installer, not updater download/UI/IPC or observed relaunch'
+      }
     })
   }
 } catch (error) {
@@ -360,10 +423,10 @@ try {
   }
   save()
 }
-assert.equal(cases.length, 4, 'all required cases must execute')
+assert.equal(cases.length, 5, 'all required cases must execute')
 assert.equal(
   firstFailure,
   null,
   'see cases.json for first failure; never report green on missing cases'
 )
-console.log('ALL FOUR PACKAGED CASES EXECUTED AND MATCHED EXPECTATIONS')
+console.log('ALL FIVE PACKAGED CASES EXECUTED AND MATCHED EXPECTATIONS')
