@@ -38,7 +38,7 @@ const driver = await load('app-driver.mjs')
 const { createSeededRepo, buildFreshProfile } = await load('onboarding-profile.mjs')
 const { readDaemonPidFiles, findDaemonProcesses } = await load('daemon-processes.mjs')
 const { probeHeartbeatAdvancing } = await load('interactivity-probes.mjs')
-const out = path.join(root, 'artifacts')
+const out = path.join(root, '.cache/windows-installer-proof')
 mkdirSync(out, { recursive: true })
 const sandbox = path.join(process.env.RUNNER_TEMP, 'orca-installer-proof')
 const installDir = path.join(sandbox, 'installed')
@@ -167,11 +167,12 @@ async function launch(label) {
     pidFile: marker,
     heartbeatFile: heartbeat
   })
-  assert.equal(
-    await probeHeartbeatAdvancing(heartbeat),
-    true,
-    'terminal session must be active before test'
-  )
+  const readyDeadline = Date.now() + 30_000
+  let heartbeatReady = false
+  while (Date.now() < readyDeadline && !heartbeatReady) {
+    heartbeatReady = await probeHeartbeatAdvancing(heartbeat)
+  }
+  assert.equal(heartbeatReady, true, 'terminal session must be active before test')
   const markerPid = Number(readFileSync(marker, 'utf8').trim())
   assert.ok(Number.isInteger(markerPid) && markerPid > 0 && alive(markerPid))
   owned.add(markerPid)

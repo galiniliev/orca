@@ -44,7 +44,7 @@ jobs:
         uses: actions/checkout@v6
         with:
           ref: ${{ github.sha }}
-          path: .validation
+          path: tests/fork-installer-validation
           sparse-checkout: tests/tools/windows-installer-validation
           persist-credentials: false
       - name: Record source admission
@@ -57,8 +57,8 @@ jobs:
           $actual = git rev-parse HEAD
           if ($actual -ne $env:EXPECTED_SOURCE) { throw 'Source revision mismatch' }
           if ($env:GITHUB_REPOSITORY -ne 'galiniliev/orca' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted') { throw 'Disposable fork-only runner required' }
-          New-Item -ItemType Directory -Force artifacts | Out-Null
-          @{ source = $actual; harness = $env:VALIDATION_HEAD; label = $env:VALIDATION_LABEL; runner = $env:RUNNER_OS; arch = $env:RUNNER_ARCH } | ConvertTo-Json | Set-Content artifacts/provenance.json
+          New-Item -ItemType Directory -Force .cache/windows-installer-proof | Out-Null
+          @{ source = $actual; harness = $env:VALIDATION_HEAD; label = $env:VALIDATION_LABEL; runner = $env:RUNNER_OS; arch = $env:RUNNER_ARCH } | ConvertTo-Json | Set-Content .cache/windows-installer-proof/provenance.json
           'TrackFileAccess=false' >> $env:GITHUB_ENV
       - uses: ./.github/actions/install-node-dependencies
         with:
@@ -101,13 +101,13 @@ jobs:
           VALIDATION_LABEL: ${{ matrix.label }}
           EXPECTED_SOURCE: ${{ matrix.source }}
         run: |
-          node .validation/tests/tools/windows-installer-validation/packaged.mjs --source-root . --installer dist/orca-windows-setup.exe
+          node tests/fork-installer-validation/tests/tools/windows-installer-validation/packaged.mjs --source-root . --installer dist/orca-windows-setup.exe
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Preserve case evidence including first failure
         if: always()
         uses: actions/upload-artifact@v7
         with:
           name: windows-installer-${{ matrix.label }}-${{ github.run_attempt }}
-          path: artifacts/
+          path: .cache/windows-installer-proof/
           if-no-files-found: warn
           retention-days: 7
