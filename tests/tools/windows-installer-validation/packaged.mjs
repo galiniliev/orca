@@ -26,8 +26,9 @@ assert.equal(process.env.ORCA_BACKGROUND_LAUNCH, '1')
 const arg = (key) => process.argv[process.argv.indexOf(key) + 1]
 const root = path.resolve(arg('--source-root'))
 const installer = path.resolve(arg('--installer'))
+const legacyInstaller = path.resolve(arg('--legacy-installer'))
 const expected = process.env.VALIDATION_LABEL
-assert.ok(['base', 'head'].includes(expected))
+assert.ok(['before', 'head'].includes(expected))
 assert.equal(
   execFileSync('git', ['rev-parse', 'HEAD'], { cwd: root, encoding: 'utf8' }).trim(),
   process.env.EXPECTED_SOURCE
@@ -38,6 +39,7 @@ const driver = await load('app-driver.mjs')
 const { createSeededRepo, buildFreshProfile } = await load('onboarding-profile.mjs')
 const { readDaemonPidFiles, findDaemonProcesses } = await load('daemon-processes.mjs')
 const { probeHeartbeatAdvancing } = await load('interactivity-probes.mjs')
+const { silentInstall } = await load('installer-steps.mjs')
 const out = path.join(root, '.cache/windows-installer-proof')
 mkdirSync(out, { recursive: true })
 const sandbox = path.join(process.env.RUNNER_TEMP, 'orca-installer-proof')
@@ -92,6 +94,11 @@ function save() {
         source: process.env.EXPECTED_SOURCE,
         label: expected,
         installerSha256: digest(installer),
+        legacySource: process.env.LEGACY_SOURCE,
+        legacyInstallerSha256: digest(legacyInstaller),
+        knownContractFailures: cases
+          .filter((item) => item.evidence?.contractSatisfied === false)
+          .map((item) => item.name),
         firstFailure,
         cases
       },
@@ -118,9 +125,9 @@ async function record(name, fn) {
   console.log(JSON.stringify(item))
   return item.status === 'passed'
 }
-async function install(args) {
+async function install(args, setup = installer) {
   const started = Date.now()
-  const child = spawn(installer, [...args, `/D=${installDir}`], {
+  const child = spawn(setup, [...args, `/D=${installDir}`], {
     windowsHide: true,
     env: { ...process.env, ORCA_BACKGROUND_LAUNCH: '1' },
     stdio: ['ignore', 'pipe', 'pipe']
@@ -285,42 +292,206 @@ async function busy(stale) {
     path.join(out, `${stale ? 'stale' : 'busy'}-after-tree.json`),
     JSON.stringify(after, null, 2)
   )
-  if (expected === 'head') {
-    assert.equal(result.code, 1618, 'external busy installer must return exact retry status')
-    assert.equal(observed.appSurvived, true)
-    assert.equal(observed.sidecarSurvived, true)
-    assert.equal(state.sidecar.exitCode, null, 'original child handle must not have exited')
-    assert.equal(
-      await session.app.evaluate(() => process.pid),
-      state.pid,
-      'original main must still respond'
-    )
-    assert.equal(observed.installationUnchanged, true)
-    assert.equal(observed.lockUnchanged, true)
-    assert.deepEqual(events, [], 'no stop-sidecar lock may be published even transiently')
-  } else {
-    assert.equal(result.code, 0, 'matched baseline should complete destructive upgrade')
-    assert.equal(observed.appSurvived, false, 'baseline must demonstrate unwanted app termination')
-    assert.equal(
-      observed.sidecarSurvived,
-      false,
-      'baseline must demonstrate in-install helper termination'
-    )
-    assert.ok(events.length > 0, 'baseline should publish coordination lock')
-    session = null
-  }
+  assert.equal(result.code, 1618, 'external busy installer must return exact retry status')
+  assert.equal(observed.appSurvived, true)
+  assert.equal(observed.sidecarSurvived, true)
+  assert.equal(state.sidecar.exitCode, null, 'original child handle must not have exited')
+  assert.equal(
+    await session.app.evaluate(() => process.pid),
+    state.pid,
+    'original main still responds'
+  )
+  assert.equal(observed.installationUnchanged, true)
+  assert.equal(observed.lockUnchanged, true)
+  assert.deepEqual(events, [], 'no stop-sidecar lock may be published even transiently')
   assert.equal(observed.daemonSurvived, true)
   assert.equal(observed.sessionPidSurvived, true)
   assert.equal(observed.heartbeatAdvancing, true)
-  if (expected === 'head') {
-    state.sidecar.kill()
-    await close()
-  }
+  state.sidecar.kill()
+  await close()
   if (existsSync(lock)) {
     unlinkSync(lock)
   }
   return observed
 }
+
+async function observeUpdate(label, run) {
+  const before = tree(installDir)
+  const beforeLock = existsSync(lock)
+    ? { content: readFileSync(lock, 'utf8'), mtimeMs: statSync(lock).mtimeMs }
+    : null
+  const lockEvents = []
+  const watcher = watch(coordinationDir, (event, name) => {
+    if (String(name).startsWith('install.lock')) {
+      lockEvents.push({ event, name: String(name), at: Date.now() })
+    }
+  })
+  let result
+  try {
+    result = await run()
+    await delay(500)
+  } finally {
+    watcher.close()
+  }
+  const after = tree(installDir)
+  const observation = {
+    result,
+    installationUnchanged: JSON.stringify(before) === JSON.stringify(after),
+    lockEvents,
+    lockUnchanged:
+      JSON.stringify(beforeLock) ===
+      JSON.stringify(
+        existsSync(lock)
+          ? { content: readFileSync(lock, 'utf8'), mtimeMs: statSync(lock).mtimeMs }
+          : null
+      )
+  }
+  for (const [suffix, data] of Object.entries({ observation, before, after })) {
+    writeFileSync(path.join(out, `${label}-${suffix}.json`), JSON.stringify(data, null, 2))
+  }
+  return observation
+}
+async function startMainChild(state, label) {
+  const heartbeat = path.join(sandbox, `${label}-orphan-heartbeat.txt`)
+  const script = path.join(sandbox, `${label}-orphan.cjs`)
+  writeFileSync(
+    script,
+    `const fs = require('node:fs'); setInterval(() => fs.writeFileSync(${JSON.stringify(heartbeat)}, String(Date.now())), 200)\n`
+  )
+  const child = await session.app.evaluate((_electron, script) => {
+    const child = process.getBuiltinModule('node:child_process').spawn(process.execPath, [script], {
+      env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' },
+      detached: true,
+      stdio: 'ignore',
+      windowsHide: true
+    })
+    child.unref()
+    return { pid: child.pid, parentPid: process.pid, image: process.execPath }
+  }, script)
+  assert.equal(child.parentPid, state.pid)
+  assert.equal(
+    child.image.toLowerCase(),
+    exe.toLowerCase(),
+    'helper deliberately shares main image'
+  )
+  owned.add(child.pid)
+  const deadline = Date.now() + 15_000
+  while (!existsSync(heartbeat) && Date.now() < deadline) {
+    await delay(200)
+  }
+  assert.ok(existsSync(heartbeat) && alive(child.pid), 'real main child must start before quit')
+  return { ...child, heartbeat }
+}
+async function legacyQuit() {
+  await close()
+  const old = await install(['/S', '--updated', '--orca-update-handoff'], legacyInstaller)
+  assert.equal(old.code, 0, 'install actual unpatched source on the disposable runner')
+  const oldAsar = digest(path.join(installDir, 'resources/app.asar'))
+  const sentinel = path.join(installDir, 'legacy-old-payload.txt')
+  writeFileSync(sentinel, 'legacy replacement required')
+  const state = await launch('legacy-unmarked')
+  const helper = await startMainChild(state, 'legacy')
+  await close()
+  assert.equal(alive(state.pid), false, 'old main has fully exited, not just hidden its window')
+  assert.equal(
+    alive(helper.pid),
+    true,
+    'actual old-main child lingers with the same executable image'
+  )
+  const observed = await observeUpdate('legacy-unmarked', () => install(['/S', '--updated']))
+  const evidence = {
+    ...observed,
+    mainExited: !alive(state.pid),
+    helperSurvived: alive(helper.pid),
+    helperHeartbeatAdvancing: await probeHeartbeatAdvancing(helper.heartbeat),
+    sidecarSurvived: alive(state.sidecar.pid),
+    contractSatisfied: false,
+    knownRegression:
+      'Legacy unmarked quit cannot complete while helpers linger; no consent inferred from absence of main',
+    legacySource: process.env.LEGACY_SOURCE,
+    helper,
+    sessions: await sessionsSurvive(),
+    boundary:
+      'Actual old source app and child, then direct legacy installer argv; not updater download/UI/onQuit execution'
+  }
+  writeFileSync(path.join(out, 'legacy-result.json'), JSON.stringify(evidence, null, 2))
+  assert.equal(observed.result.code, 1618)
+  assert.equal(evidence.mainExited, true)
+  assert.equal(evidence.helperSurvived, true)
+  assert.equal(evidence.helperHeartbeatAdvancing, true)
+  assert.equal(evidence.sidecarSurvived, true)
+  assert.equal(observed.installationUnchanged, true)
+  assert.equal(observed.lockUnchanged, true)
+  assert.deepEqual(observed.lockEvents, [])
+  process.kill(helper.pid)
+  state.sidecar.kill()
+  for (
+    let attempt = 0;
+    attempt < 50 && (alive(helper.pid) || alive(state.sidecar.pid));
+    attempt++
+  ) {
+    await delay(100)
+  }
+  assert.equal(alive(helper.pid), false)
+  assert.equal(alive(state.sidecar.pid), false)
+  const retry = await install(['/S', '--updated'])
+  assert.equal(
+    retry.code,
+    0,
+    'old-to-new unmarked update succeeds when the installation is truly idle'
+  )
+  assert.equal(existsSync(sentinel), false)
+  assert.notEqual(digest(path.join(installDir, 'resources/app.asar')), oldAsar)
+  evidence.closedAppRetry = {
+    ...retry,
+    legacyPayloadReplaced: true,
+    sessions: await sessionsSurvive()
+  }
+  writeFileSync(path.join(out, 'legacy-result.json'), JSON.stringify(evidence, null, 2))
+  return evidence
+}
+async function nativeMode() {
+  const state = await launch('native-mode')
+  const helper = await startMainChild(state, 'native')
+  await close()
+  assert.equal(alive(state.pid), false)
+  assert.equal(alive(helper.pid), true)
+  const sentinel = path.join(installDir, 'native-mode-old-payload.txt')
+  writeFileSync(sentinel, 'replacement required')
+  const observed = await observeUpdate('silent-install-native-mode', () =>
+    silentInstall(installer, { installDir, updated: true })
+  )
+  const evidence = {
+    ...observed,
+    helperSurvived: alive(helper.pid),
+    sidecarSurvived: alive(state.sidecar.pid),
+    oldPayloadRemoved: !existsSync(sentinel),
+    contractSatisfied: expected === 'head',
+    helper,
+    sessions: await sessionsSurvive(),
+    boundary:
+      'Actual silentInstall helper from exact source invokes real installer, not product updater UI/IPC'
+  }
+  writeFileSync(path.join(out, 'silent-install-result.json'), JSON.stringify(evidence, null, 2))
+  if (expected === 'head') {
+    assert.equal(evidence.helperSurvived, false)
+    assert.equal(evidence.sidecarSurvived, false)
+    assert.equal(evidence.oldPayloadRemoved, true)
+    assert.equal(existsSync(lock), false)
+  } else {
+    // Preserve the first causal regression: unmarked native-mode argv gets 1618, but the old helper reports the existing same-version app as success.
+    assert.equal(evidence.helperSurvived, true)
+    assert.equal(evidence.sidecarSurvived, true)
+    assert.equal(evidence.oldPayloadRemoved, false)
+    assert.equal(observed.installationUnchanged, true)
+    assert.equal(observed.lockUnchanged, true)
+    assert.deepEqual(observed.lockEvents, [])
+    process.kill(helper.pid)
+    state.sidecar.kill()
+  }
+  return evidence
+}
+
 try {
   const fresh = await record('closed-app fresh installation', async () => {
     const result = await install(['/S'])
@@ -331,9 +502,7 @@ try {
     return result
   })
   if (fresh) {
-    await record('external live busy update: desired contract vs matched baseline', () =>
-      busy(false)
-    )
+    await record('external live busy update: unmarked retry without mutation', () => busy(false))
     await record('stale lock does not admit external live update', () => busy(true))
     await record('closed-app external update positive control', async () => {
       await close()
@@ -373,6 +542,8 @@ try {
       return { ...result, oldPayloadRemoved: true, sessions: await sessionsSurvive() }
     })
 
+    await record('native silentInstall mode: actual before/after source helper', nativeMode)
+
     await record('admitted native installer handoff without force-run', async () => {
       const state = await launch('native-handoff')
       await close()
@@ -400,6 +571,7 @@ try {
           'Direct native installer argv; actual production installer, not updater download/UI/IPC or observed relaunch'
       }
     })
+    await record('old-to-new unmarked legacy quit: unresolved safe deferral', legacyQuit)
   }
 } catch (error) {
   firstFailure ??= { name: 'harness', error: error.stack ?? String(error) }
@@ -423,10 +595,12 @@ try {
   }
   save()
 }
-assert.equal(cases.length, 5, 'all required cases must execute')
+assert.equal(cases.length, 7, 'all required cases must execute')
 assert.equal(
   firstFailure,
   null,
   'see cases.json for first failure; never report green on missing cases'
 )
-console.log('ALL FIVE PACKAGED CASES EXECUTED AND MATCHED EXPECTATIONS')
+console.log(
+  'ALL SEVEN PACKAGED CASES EXECUTED; LEGACY COMPATIBILITY REMAINS OPEN (SEE knownContractFailures)'
+)

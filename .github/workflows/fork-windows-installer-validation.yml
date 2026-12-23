@@ -15,19 +15,21 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  packaged:
+  build:
     if: github.repository == 'galiniliev/orca'
-    name: production installer (${{ matrix.label }})
+    name: build exact installer (${{ matrix.label }})
     runs-on: windows-2022
     timeout-minutes: 65
     strategy:
       fail-fast: false
       matrix:
         include:
-          - label: base
+          - label: legacy
             source: 1fcbf056a9351dfc80a447d640633b009b4bef5e
-          - label: head
+          - label: before
             source: 52e755727ef70c78582c682687c2c12ace97347f
+          - label: head
+            source: 5aec24af7b659d8dd9d59e65838dd82dc436a0f1
     env:
       ORCA_BACKGROUND_LAUNCH: '1'
       NODE_OPTIONS: --max-old-space-size=4096
@@ -95,19 +97,112 @@ jobs:
           ORCA_REUSE_PREPARED_NATIVE_RUNTIME: '1'
           ELECTRON_BUILDER_COMPRESSION_LEVEL: '1'
         run: pnpm exec electron-builder --config config/electron-builder.config.cjs --win --x64 --publish never
-      - name: Execute matched installer cases on disposable Windows
+      - name: Record packaged installer identity
         shell: pwsh
         env:
-          VALIDATION_LABEL: ${{ matrix.label }}
           EXPECTED_SOURCE: ${{ matrix.source }}
         run: |
-          node tests/fork-installer-validation/tests/tools/windows-installer-validation/packaged.mjs --source-root . --installer dist/orca-windows-setup.exe
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Preserve case evidence including first failure
+          $actual = git rev-parse HEAD
+          if ($actual -ne $env:EXPECTED_SOURCE) { throw 'Packaged source mismatch' }
+          New-Item -ItemType Directory -Force .cache/windows-installer-proof/package | Out-Null
+          Copy-Item -LiteralPath dist/orca-windows-setup.exe -Destination .cache/windows-installer-proof/package/setup.exe
+          @{ source = $actual; sha256 = (Get-FileHash -LiteralPath .cache/windows-installer-proof/package/setup.exe -Algorithm SHA256).Hash.ToLowerInvariant() } | ConvertTo-Json | Set-Content .cache/windows-installer-proof/package/manifest.json
+      - name: Retain unsigned test installer for this run only
+        uses: actions/upload-artifact@v7
+        with:
+          name: review-installer-${{ matrix.label }}
+          path: .cache/windows-installer-proof/package/
+          if-no-files-found: error
+          retention-days: 7
+      - name: Preserve build provenance including failure
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: windows-installer-${{ matrix.label }}-${{ github.run_attempt }}
-          path: .cache/windows-installer-proof/
+          name: review-build-${{ matrix.label }}-${{ github.run_attempt }}
+          path: .cache/windows-installer-proof/provenance.json
+          if-no-files-found: warn
+          retention-days: 7
+
+  validate:
+    if: github.repository == 'galiniliev/orca'
+    needs: build
+    name: packaged review cases (${{ matrix.label }})
+    runs-on: windows-2022
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: before
+            source: 52e755727ef70c78582c682687c2c12ace97347f
+          - label: head
+            source: 5aec24af7b659d8dd9d59e65838dd82dc436a0f1
+    env:
+      ORCA_BACKGROUND_LAUNCH: '1'
+      ORCA_PNPM_GLOBAL_VIRTUAL_STORE: '0'
+      NODE_OPTIONS: --max-old-space-size=4096
+      CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+      EXPECTED_SOURCE: ${{ matrix.source }}
+      VALIDATION_LABEL: ${{ matrix.label }}
+      LEGACY_SOURCE: 1fcbf056a9351dfc80a447d640633b009b4bef5e
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          repository: galiniliev/orca
+          ref: ${{ matrix.source }}
+          persist-credentials: false
+      - name: Checkout fork-only validation tools
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          path: tests/fork-installer-validation
+          sparse-checkout: tests/tools/windows-installer-validation
+          persist-credentials: false
+      - name: Require authorized disposable runner
+        shell: pwsh
+        run: |
+          if ($env:GITHUB_REPOSITORY -ne 'galiniliev/orca' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:GITHUB_REF -ne 'refs/heads/ci/windows-installer-busy-validation') { throw 'Disposable fork-only runner required' }
+          if ((git rev-parse HEAD) -ne $env:EXPECTED_SOURCE) { throw 'Tool source mismatch' }
+          'TrackFileAccess=false' >> $env:GITHUB_ENV
+      - uses: ./.github/actions/install-node-dependencies
+        with:
+          native-runtime: node
+          persist-native-cache: 'false'
+          cache-pnpm-store: 'false'
+          cache-pnpm-verification: 'false'
+      - name: Download exact target installer
+        uses: actions/download-artifact@v8
+        with:
+          name: review-installer-${{ matrix.label }}
+          path: .cache/windows-installer-proof/installers/target
+      - name: Download exact unpatched legacy installer
+        uses: actions/download-artifact@v8
+        with:
+          name: review-installer-legacy
+          path: .cache/windows-installer-proof/installers/legacy
+      - name: Verify source and artifact identities before executing installers
+        shell: pwsh
+        run: |
+          foreach ($kind in @('target', 'legacy')) {
+            $dir = ".cache/windows-installer-proof/installers/$kind"
+            $manifest = Get-Content -LiteralPath "$dir/manifest.json" -Raw | ConvertFrom-Json
+            $want = if ($kind -eq 'legacy') { $env:LEGACY_SOURCE } else { $env:EXPECTED_SOURCE }
+            if ($manifest.source -ne $want -or (Get-FileHash -LiteralPath "$dir/setup.exe" -Algorithm SHA256).Hash.ToLowerInvariant() -ne $manifest.sha256) { throw "Installer identity mismatch: $kind" }
+          }
+      - name: Execute all seven packaged cases with actual before or after source tools
+        shell: pwsh
+        run: |
+          node tests/fork-installer-validation/tests/tools/windows-installer-validation/packaged.mjs --source-root . --installer .cache/windows-installer-proof/installers/target/setup.exe --legacy-installer .cache/windows-installer-proof/installers/legacy/setup.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Preserve observations and first failure
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: review-validation-${{ matrix.label }}-${{ github.run_attempt }}
+          path: |
+            .cache/windows-installer-proof/*.json
+            .cache/windows-installer-proof/*.png
+            .cache/windows-installer-proof/*.txt
+            .cache/windows-installer-proof/installers/*/manifest.json
           if-no-files-found: warn
           retention-days: 7
